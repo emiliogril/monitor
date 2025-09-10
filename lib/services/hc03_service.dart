@@ -2,7 +2,7 @@ import 'package:flutter/services.dart';
 import 'dart:async';
 
 class HC03Service {
-  static const MethodChannel _channel = MethodChannel('health_monitor/hc03');
+  static const MethodChannel _channel = MethodChannel('hc03_channel');
   
   // Stream controllers for real-time data
   static final StreamController<Map<String, dynamic>> _measurementController = 
@@ -34,7 +34,7 @@ class HC03Service {
 
   static Future<bool> connectDevice(String deviceAddress) async {
     try {
-      final result = await _channel.invokeMethod('connectDevice', {
+      final result = await _channel.invokeMethod('connectToDevice', {
         'address': deviceAddress,
       });
       return result == true;
@@ -90,6 +90,14 @@ class HC03Service {
     }
   }
 
+  static Future<void> startScan() async {
+    try {
+      await _channel.invokeMethod('scanDevices');
+    } catch (e) {
+      _errorController.add('Error starting device scan: $e');
+    }
+  }
+  
   static Future<List<Map<String, String>>> scanDevices() async {
     try {
       final result = await _channel.invokeMethod('scanDevices');

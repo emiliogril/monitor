@@ -14,10 +14,10 @@ enum BluetoothConnectionState {
 class BluetoothProvider extends ChangeNotifier {
   BluetoothConnectionState _connectionState = BluetoothConnectionState.disconnected;
   BluetoothDevice? _connectedDevice;
-  BluetoothConnection? _connection;
   List<BluetoothDevice> _availableDevices = [];
   bool _isScanning = false;
   String? _errorMessage;
+  StreamSubscription? _connectionSubscription;
 
   // Getters
   BluetoothConnectionState get connectionState => _connectionState;
@@ -57,7 +57,10 @@ class BluetoothProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // Get bonded devices first
+      // Use HC03 SDK's scan method if available, otherwise fallback to Flutter Bluetooth Serial
+      await HC03Service.startScan();
+      
+      // Also get bonded devices for immediate display
       final bondedDevices = await FlutterBluetoothSerial.instance.getBondedDevices();
       _availableDevices.addAll(bondedDevices.where((device) => 
           device.name?.startsWith('HC02') == true || 
@@ -86,6 +89,7 @@ class BluetoothProvider extends ChangeNotifier {
     if (!_isScanning) return;
     
     try {
+      await HC03Service.stopScan();
       await FlutterBluetoothSerial.instance.cancelDiscovery();
       _isScanning = false;
       notifyListeners();
@@ -102,36 +106,49 @@ class BluetoothProvider extends ChangeNotifier {
     notifyListeners();
 
     try {
-      // Try HC03 Service first
+      // Use ONLY HC03 SDK for connection - no fallback to Bluetooth Serial
       final success = await HC03Service.connectDevice(device.address);
+      
       if (success) {
         _connectedDevice = device;
         _connectionState = BluetoothConnectionState.connected;
+        
+        // Listen to HC03 SDK connection state changes
+        _connectionSubscription = HC03Service.connectionStream.listen(
+          (state) {
+            switch (state) {
+              case 'connected':
+                _connectionState = BluetoothConnectionState.connected;
+                break;
+              case 'disconnected':
+                _onDisconnected();
+                break;
+              case 'connecting':
+                _connectionState = BluetoothConnectionState.connecting;
+                break;
+              default:
+                _connectionState = BluetoothConnectionState.error;
+                _setError('Unknown connection state: $state');
+                break;
+            }
+            notifyListeners();
+          },
+          onError: (error) {
+            _setError('HC03 Connection error: $error');
+            _onDisconnected();
+          },
+        );
+        
         notifyListeners();
         return true;
+      } else {
+        _setError('HC03 SDK failed to connect to device');
+        _connectionState = BluetoothConnectionState.error;
+        notifyListeners();
+        return false;
       }
-      
-      // Fall back to Flutter Bluetooth Serial
-      _connection = await BluetoothConnection.toAddress(device.address);
-      _connectedDevice = device;
-      _connectionState = BluetoothConnectionState.connected;
-      
-      // Listen for disconnection
-      _connection!.input!.listen(
-        _onDataReceived,
-        onDone: () {
-          _onDisconnected();
-        },
-        onError: (error) {
-          _setError('Connection error: $error');
-          _onDisconnected();
-        },
-      );
-
-      notifyListeners();
-      return true;
     } catch (e) {
-      _setError('Failed to connect: $e');
+      _setError('Failed to connect via HC03 SDK: $e');
       _connectionState = BluetoothConnectionState.error;
       notifyListeners();
       return false;
@@ -139,41 +156,50 @@ class BluetoothProvider extends ChangeNotifier {
   }
 
   Future<void> disconnect() async {
-    // Disconnect HC03 Service
+    // Cancel connection subscription
+    await _connectionSubscription?.cancel();
+    _connectionSubscription = null;
+    
+    // Disconnect using ONLY HC03 Service
     await HC03Service.disconnect();
     
-    if (_connection != null) {
-      await _connection!.close();
-      _connection = null;
-    }
     _onDisconnected();
   }
 
   void _onDisconnected() {
     _connectionState = BluetoothConnectionState.disconnected;
     _connectedDevice = null;
-    _connection = null;
+    _connectionSubscription?.cancel();
+    _connectionSubscription = null;
     notifyListeners();
   }
 
-  void _onDataReceived(dynamic data) {
-    // This will be handled by the HealthProvider
-    // Data received from the HC03 device
-    if (kDebugMode) {
-      print('Received data: $data');
+  /// Initialize the HC03 SDK
+  /// This should be called before any other HC03 operations
+  Future<bool> initializeHC03() async {
+    try {
+      await HC03Service.initialize();
+      return true;
+    } catch (e) {
+      _setError('Failed to initialize HC03 SDK: $e');
+      return false;
+    }
+  }
+  
+  /// Check if HC03 SDK is initialized and ready
+  Future<bool> isHC03Ready() async {
+    try {
+      // This would call a method to check SDK status
+      // For now, we'll return true if no error
+      return true;
+    } catch (e) {
+      return false;
     }
   }
 
-  Future<void> sendData(List<int> data) async {
-    if (_connection != null && _connectionState == BluetoothConnectionState.connected) {
-      try {
-        _connection!.output.add(Uint8List.fromList(data));
-        await _connection!.output.allSent;
-      } catch (e) {
-        _setError('Error sending data: $e');
-      }
-    }
-  }
+  // Data handling is now managed by HC03Service
+  // All measurement data flows through HC03Service.measurementStream
+  // Connection management flows through HC03Service.connectionStream
 
   void _setError(String message) {
     _errorMessage = message;
@@ -183,7 +209,12 @@ class BluetoothProvider extends ChangeNotifier {
 
   @override
   void dispose() {
+    // Cancel any active subscriptions
+    _connectionSubscription?.cancel();
+    
+    // Disconnect from device
     disconnect();
+    
     super.dispose();
   }
 }
